@@ -1,15 +1,20 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import remarkBreaks from 'remark-breaks'
 import rehypeRaw from 'rehype-raw'
 import MermaidDiagram from './MermaidDiagram'
 import CodeMirror from '@uiw/react-codemirror'
 import { markdown } from '@codemirror/lang-markdown'
-import { oneDark } from '@codemirror/theme-one-dark'
 import { EditorView, keymap } from '@codemirror/view'
 import { Prec } from '@codemirror/state'
+import { syntaxHighlighting } from '@codemirror/language'
+import { oneDarkHighlightStyle } from '@codemirror/theme-one-dark'
 
 const API = '/itoco/api'
+
+const folderParam = (f) => `?folder=${encodeURIComponent(f)}`
+const folderName = (f) => f.replace(/\\/g, '/').split('/').filter(Boolean).pop() || f
 
 const mdComponents = {
   code({ className, children }) {
@@ -20,29 +25,34 @@ const mdComponents = {
 }
 
 export default function App() {
-  const [folder, setFolder] = useState('')
-  const [folderInput, setFolderInput] = useState('')
+  const [folders, setFolders] = useState([])
+  const [activeFolder, setActiveFolder] = useState('')
   const [files, setFiles] = useState([])
   const [selectedFile, setSelectedFile] = useState(null)
   const [editorInitValue, setEditorInitValue] = useState('')
   const [previewContent, setPreviewContent] = useState('')
   const [isDirty, setIsDirty] = useState(false)
-  const [showSettings, setShowSettings] = useState(false)
+  const [showFolderManager, setShowFolderManager] = useState(false)
   const [showNewFile, setShowNewFile] = useState(false)
   const [newFilename, setNewFilename] = useState('')
-  const [settingsError, setSettingsError] = useState('')
+  const [addFolderInput, setAddFolderInput] = useState('')
+  const [addFolderError, setAddFolderError] = useState('')
+  const [folderNavOpen, setFolderNavOpen] = useState(true)
+  const [sidebarOpen, setSidebarOpen] = useState(true)
 
   const currentContentRef = useRef('')
   const saveTimerRef = useRef(null)
   const selectedFileRef = useRef(null)
+  const activeFolderRef = useRef('')
   const editorViewRef = useRef(null)
-  // stable refs to avoid stale closures in useMemo extensions
+  const previewRef = useRef(null)
   const setIsDirtyRef = useRef(setIsDirty)
   setIsDirtyRef.current = setIsDirty
   const tabRunRef = useRef(null)
   const tabShiftRef = useRef(null)
 
   useEffect(() => { selectedFileRef.current = selectedFile }, [selectedFile])
+  useEffect(() => { activeFolderRef.current = activeFolder }, [activeFolder])
 
   tabRunRef.current = (view) => {
     const { state } = view
@@ -77,22 +87,22 @@ export default function App() {
   }
 
   // ── 保存 ──────────────────────────────────────
-  const doSave = (file, content) =>
-    fetch(`${API}/files/${encodeURIComponent(file)}`, {
+  const doSave = (folder, file, content) =>
+    fetch(`${API}/files/${encodeURIComponent(file)}${folderParam(folder)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content }),
     }).then(() => setIsDirtyRef.current(false))
 
-  const scheduleSave = (file, content) => {
+  const scheduleSave = (folder, file, content) => {
     clearTimeout(saveTimerRef.current)
-    saveTimerRef.current = setTimeout(() => { if (file) doSave(file, content) }, 800)
+    saveTimerRef.current = setTimeout(() => { if (folder && file) doSave(folder, file, content) }, 800)
   }
 
   const flushSave = async () => {
     clearTimeout(saveTimerRef.current)
-    if (selectedFileRef.current && isDirty)
-      await doSave(selectedFileRef.current, currentContentRef.current)
+    if (activeFolderRef.current && selectedFileRef.current && isDirty)
+      await doSave(activeFolderRef.current, selectedFileRef.current, currentContentRef.current)
   }
 
   // ── CodeMirror 変更ハンドラ ────────────────────
@@ -100,7 +110,7 @@ export default function App() {
     currentContentRef.current = value
     setPreviewContent(value)
     setIsDirty(true)
-    scheduleSave(selectedFileRef.current, value)
+    scheduleSave(activeFolderRef.current, selectedFileRef.current, value)
   }
 
   // ── CodeMirror 拡張 ────────────────────────────
@@ -110,8 +120,9 @@ export default function App() {
         key: 'Mod-s',
         run: () => {
           clearTimeout(saveTimerRef.current)
+          const folder = activeFolderRef.current
           const file = selectedFileRef.current
-          if (file) doSave(file, currentContentRef.current)
+          if (folder && file) doSave(folder, file, currentContentRef.current)
           return true
         }
       },
@@ -165,7 +176,7 @@ export default function App() {
             const reader = new FileReader()
             reader.onload = async (ev) => {
               const base64 = ev.target.result.split(',')[1]
-              const res = await fetch(`${API}/images`, {
+              const res = await fetch(`${API}/images${folderParam(activeFolderRef.current)}`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ data: base64, ext }),
@@ -184,7 +195,7 @@ export default function App() {
       }
     })
 
-    return [markdown(), EditorView.lineWrapping, Prec.highest(customKeymap), imagePaste]
+    return [markdown(), syntaxHighlighting(oneDarkHighlightStyle), EditorView.lineWrapping, Prec.highest(customKeymap), imagePaste]
   }, [])
 
   // ── ツールバーアクション ──────────────────────
@@ -236,6 +247,57 @@ export default function App() {
     dispatch({ changes: { from, to: from, insert: tpl }, selection: { anchor: from + 2, head: from + 4 } })
   }
 
+  const handleOpenPreview = () => {
+    const content = previewRef.current?.innerHTML
+    if (!content) return
+    const win = window.open('', '_blank')
+    win.document.write(`<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>${selectedFile ? selectedFile.replace(/\.md$/, '') : 'プレビュー'}</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: 'Segoe UI', sans-serif; color: #24292f; padding: 40px; max-width: 860px; margin: 0 auto; line-height: 1.8; font-size: .95rem; }
+  .print-bar { display: flex; justify-content: flex-end; gap: 10px; margin-bottom: 32px; }
+  .print-bar button { padding: 8px 20px; border-radius: 8px; border: 1px solid #d0d0d0; background: #f5f5f5; cursor: pointer; font-size: .88rem; }
+  .print-bar button:hover { background: #e8e8e8; }
+  .print-bar button.primary { background: #444; color: #fff; border-color: #444; font-weight: bold; }
+  .print-bar button.primary:hover { background: #222; }
+  @media print { .print-bar { display: none; } }
+  h1,h2,h3,h4,h5,h6 { margin: 1.4em 0 .5em; line-height: 1.3; }
+  h1 { font-size: 1.9em; border-bottom: 2px solid #eaecef; padding-bottom: .3em; margin-top: 0; }
+  h2 { font-size: 1.45em; border-bottom: 1px solid #eaecef; padding-bottom: .2em; }
+  h3 { font-size: 1.2em; }
+  p { margin: .7em 0; }
+  a { color: #0969da; }
+  strong { color: #1a1a1a; }
+  code { background: #f6f8fa; border: 1px solid #e1e4e8; border-radius: 4px; padding: .15em .4em; font-family: 'Consolas','Courier New',monospace; font-size: .85em; color: #d63200; }
+  pre { background: #f6f8fa; border: 1px solid #e1e4e8; border-radius: 8px; padding: 16px 20px; overflow-x: auto; margin: .9em 0; }
+  pre code { background: none; border: none; color: #24292f; padding: 0; font-size: .88em; }
+  ul,ol { padding-left: 1.8em; margin: .5em 0; }
+  li { margin: .25em 0; }
+  blockquote { border-left: 4px solid #d0d7de; padding: .4em 1em; color: #57606a; margin: .9em 0; background: #f6f8fa; border-radius: 0 6px 6px 0; }
+  blockquote p { margin: 0; }
+  table { border-collapse: collapse; width: 100%; margin: .9em 0; }
+  th,td { border: 1px solid #d0d7de; padding: 7px 14px; text-align: left; }
+  th { background: #f6f8fa; font-weight: 600; }
+  tr:nth-child(even) td { background: #f6f8fa; }
+  hr { border: none; border-top: 2px solid #eaecef; margin: 1.5em 0; }
+  img { max-width: 100%; border-radius: 6px; }
+  svg { max-width: 100%; height: auto; }
+</style>
+</head>
+<body>
+<div class="print-bar">
+  <button onclick="window.close()">閉じる</button>
+  <button class="primary" onclick="window.print()">🖨 PDF出力</button>
+</div>
+${content}
+</body></html>`)
+    win.document.close()
+  }
+
   const toolbarItems = [
     { label: 'B',   title: '太字',           style: { fontWeight: 'bold' },             action: () => applyInline('**', '**') },
     { label: 'I',   title: '斜体',           style: { fontStyle: 'italic' },            action: () => applyInline('*', '*') },
@@ -257,19 +319,46 @@ export default function App() {
   const fetchSettings = async () => {
     const res = await fetch(`${API}/settings`)
     const data = await res.json()
-    setFolder(data.folder || '')
-    setFolderInput(data.folder || '')
-    if (!data.folder) setShowSettings(true)
+    const list = data.folders || []
+    setFolders(list)
+    if (list.length > 0) {
+      setActiveFolder(list[0])
+      activeFolderRef.current = list[0]
+      fetchFiles(list[0])
+    } else {
+      setShowFolderManager(true)
+    }
   }
 
-  const fetchFiles = async () => {
-    const res = await fetch(`${API}/files`)
+  const fetchFiles = async (folder) => {
+    if (!folder) return setFiles([])
+    const res = await fetch(`${API}/files${folderParam(folder)}`)
     if (res.ok) setFiles(await res.json())
+    else setFiles([])
+  }
+
+  const switchFolder = async (folder) => {
+    await flushSave()
+    setActiveFolder(folder)
+    activeFolderRef.current = folder
+    setSelectedFile(null)
+    selectedFileRef.current = null
+    setPreviewContent('')
+    currentContentRef.current = ''
+    setEditorInitValue('')
+    setIsDirty(false)
+    setShowNewFile(false)
+    const res = await fetch(`${API}/files${folderParam(folder)}`)
+    if (!res.ok) return setFiles([])
+    const list = await res.json()
+    setFiles(list)
+    if (list.length > 0) openFile(list[0])
   }
 
   const openFile = async (filename) => {
     await flushSave()
-    const res = await fetch(`${API}/files/${encodeURIComponent(filename)}`)
+    const folder = activeFolderRef.current
+    const res = await fetch(`${API}/files/${encodeURIComponent(filename)}${folderParam(folder)}`)
     const data = await res.json()
     currentContentRef.current = data.content
     setEditorInitValue(data.content)
@@ -281,7 +370,8 @@ export default function App() {
   const createFile = async () => {
     const name = newFilename.trim()
     if (!name) return
-    const res = await fetch(`${API}/files`, {
+    const folder = activeFolderRef.current
+    const res = await fetch(`${API}/files${folderParam(folder)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ filename: name }),
@@ -290,7 +380,7 @@ export default function App() {
       const data = await res.json()
       setNewFilename('')
       setShowNewFile(false)
-      await fetchFiles()
+      await fetchFiles(folder)
       openFile(data.filename)
     } else {
       const err = await res.json()
@@ -300,59 +390,128 @@ export default function App() {
 
   const deleteFile = async (filename) => {
     if (!confirm(`「${filename}」を削除しますか？`)) return
-    await fetch(`${API}/files/${encodeURIComponent(filename)}`, { method: 'DELETE' })
+    const folder = activeFolderRef.current
+    await fetch(`${API}/files/${encodeURIComponent(filename)}${folderParam(folder)}`, { method: 'DELETE' })
     if (selectedFile === filename) {
       setSelectedFile(null)
       setPreviewContent('')
       currentContentRef.current = ''
       setIsDirty(false)
     }
-    fetchFiles()
+    fetchFiles(folder)
   }
 
-  const saveSettings = async () => {
-    setSettingsError('')
-    const res = await fetch(`${API}/settings`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ folder: folderInput }),
-    })
-    if (res.ok) {
+  const openFolderDialog = async () => {
+    try {
+      const res = await fetch(`${API}/dialog/folder`)
       const data = await res.json()
-      setFolder(data.folder)
-      setShowSettings(false)
-      setSelectedFile(null)
-      setPreviewContent('')
-      currentContentRef.current = ''
-      setIsDirty(false)
-      fetchFiles()
-    } else {
-      const err = await res.json()
-      setSettingsError(err.error)
+      if (data.path) setAddFolderInput(data.path)
+    } catch {
+      setAddFolderError('ダイアログを開けませんでした')
     }
   }
 
-  useEffect(() => { fetchSettings(); fetchFiles() }, [])
+  const addFolder = async () => {
+    setAddFolderError('')
+    const folder = addFolderInput.trim()
+    if (!folder) return
+    try {
+      const res = await fetch(`${API}/settings/folders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folder }),
+      })
+      const data = await res.json()
+      if (res.ok) {
+        setFolders(data.folders)
+        setAddFolderInput('')
+        if (!activeFolder) {
+          setActiveFolder(data.folders[0])
+          activeFolderRef.current = data.folders[0]
+          fetchFiles(data.folders[0])
+        }
+      } else {
+        setAddFolderError(data.error || 'エラーが発生しました')
+      }
+    } catch {
+      setAddFolderError('サーバーに接続できません')
+    }
+  }
+
+  const removeFolder = async (folder) => {
+    const res = await fetch(`${API}/settings/folders/remove`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folder }),
+    })
+    if (res.ok) {
+      const data = await res.json()
+      setFolders(data.folders)
+      if (activeFolder === folder) {
+        const next = data.folders[0] || ''
+        setActiveFolder(next)
+        activeFolderRef.current = next
+        setSelectedFile(null)
+        setPreviewContent('')
+        currentContentRef.current = ''
+        setIsDirty(false)
+        fetchFiles(next)
+      }
+    }
+  }
+
+  useEffect(() => { fetchSettings() }, [])
 
   // ── JSX ──────────────────────────────────────
   return (
     <div className="app">
-      <header className="header">
-        <span className="app-title">Markdown Editor</span>
-        <span className="folder-path">{folder || 'フォルダ未設定'}</span>
-        <button className="btn-settings" onClick={() => { setFolderInput(folder); setSettingsError(''); setShowSettings(true) }}>
-          ⚙ 設定
-        </button>
-      </header>
-
       <div className="layout">
-        <aside className="sidebar">
+        {/* ── フォルダナビ ── */}
+        <nav className={`folder-nav${folderNavOpen ? '' : ' collapsed'}`}>
+          <div className="folder-nav-header">
+            {folderNavOpen && <span className="folder-nav-title">フォルダ</span>}
+            {folderNavOpen && <button className="btn-icon" title="フォルダを追加"
+              onClick={() => { setAddFolderInput(''); setAddFolderError(''); setShowFolderManager(true) }}>＋</button>}
+            <button className="btn-collapse btn-collapse-dark" title={folderNavOpen ? '折りたたむ' : '展開する'}
+              onClick={() => setFolderNavOpen(v => !v)}>
+              {folderNavOpen ? '‹' : '›'}
+            </button>
+          </div>
+          {folderNavOpen && <>
+            <ul className="folder-list">
+              {folders.map(f => (
+                <li key={f}
+                  className={`folder-item ${f === activeFolder ? 'active' : ''}`}
+                  title={f}
+                  onClick={() => switchFolder(f)}
+                >
+                  <span className="folder-icon">📁</span>
+                  <span className="folder-label">{folderName(f)}</span>
+                  <button className="btn-del-folder" onClick={e => { e.stopPropagation(); removeFolder(f) }}>✕</button>
+                </li>
+              ))}
+              {folders.length === 0 && (
+                <li className="folder-empty">フォルダを追加してください</li>
+              )}
+            </ul>
+            <button className="btn-folder-manage" onClick={() => { setAddFolderInput(''); setAddFolderError(''); setShowFolderManager(true) }}>
+              ⚙ フォルダ管理
+            </button>
+          </>}
+        </nav>
+
+        {/* ── ファイルサイドバー ── */}
+        <aside className={`sidebar${sidebarOpen ? '' : ' collapsed'}`}>
           <div className="sidebar-header">
-            <span className="sidebar-title">ファイル</span>
-            <button className="btn-icon" onClick={() => setShowNewFile(v => !v)} title="新規作成">＋</button>
+            {sidebarOpen && <span className="sidebar-title">ファイル</span>}
+            {sidebarOpen && <button className="btn-icon" onClick={() => setShowNewFile(v => !v)} title="新規作成" disabled={!activeFolder}>＋</button>}
+            <button className="btn-collapse btn-collapse-light" title={sidebarOpen ? '折りたたむ' : '展開する'}
+              onClick={() => { setSidebarOpen(v => !v); setShowNewFile(false) }}>
+              {sidebarOpen ? '‹' : '›'}
+            </button>
           </div>
 
-          {showNewFile && (
+          {sidebarOpen && showNewFile && (
             <div className="new-file-row">
               <input
                 autoFocus
@@ -368,7 +527,7 @@ export default function App() {
             </div>
           )}
 
-          <ul className="file-list">
+          {sidebarOpen && <ul className="file-list">
             {files.map(f => (
               <li key={f} className={`file-item ${f === selectedFile ? 'active' : ''}`} onClick={() => openFile(f)}>
                 <span className="file-name">{f.replace(/\.md$/, '')}</span>
@@ -377,10 +536,10 @@ export default function App() {
             ))}
             {files.length === 0 && (
               <li className="file-empty">
-                {folder ? '.mdファイルがありません' : 'フォルダを設定してください'}
+                {activeFolder ? '.mdファイルがありません' : 'フォルダを選択してください'}
               </li>
             )}
-          </ul>
+          </ul>}
         </aside>
 
         <div className="editor-pane">
@@ -407,9 +566,8 @@ export default function App() {
           )}
 
           <CodeMirror
-            key={selectedFile ?? '__empty__'}
+            key={`${activeFolder}__${selectedFile ?? '__empty__'}`}
             value={editorInitValue}
-            theme={oneDark}
             extensions={extensions}
             indentWithTab={false}
             onChange={handleCmChange}
@@ -429,37 +587,55 @@ export default function App() {
         </div>
 
         <div className="preview-pane">
-          <div className="pane-header">プレビュー</div>
-          <div className="preview">
-            <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeRaw]} components={mdComponents}>
+          <div className="pane-header">
+            <span>プレビュー</span>
+            {selectedFile && <button className="btn-open-preview" onClick={handleOpenPreview} title="別タブで開く / PDF出力">↗ PDF</button>}
+          </div>
+          <div className="preview" ref={previewRef}>
+            <ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]} rehypePlugins={[rehypeRaw]} components={mdComponents}>
               {previewContent}
             </ReactMarkdown>
           </div>
         </div>
       </div>
 
-      {showSettings && (
-        <div className="modal-overlay" onClick={() => setShowSettings(false)}>
+      {showFolderManager && (
+        <div className="modal-overlay" onClick={() => setShowFolderManager(false)}>
           <div className="modal" onClick={e => e.stopPropagation()}>
-            <h2 className="modal-title">設定</h2>
-            <div className="modal-field">
-              <label>Markdownファイルのフォルダパス</label>
-              <input
-                autoFocus
-                type="text"
-                value={folderInput}
-                onChange={e => setFolderInput(e.target.value)}
-                onKeyDown={e => {
-                  if (e.key === 'Enter') saveSettings()
-                  if (e.key === 'Escape') setShowSettings(false)
-                }}
-                placeholder="例: C:\Users\naeka\Documents\notes"
-              />
-              {settingsError && <span className="error">{settingsError}</span>}
+            <h2 className="modal-title">フォルダ管理</h2>
+
+            {folders.length > 0 && (
+              <ul className="folder-manager-list">
+                {folders.map(f => (
+                  <li key={f} className="folder-manager-item">
+                    <span className="folder-manager-path" title={f}>{f}</span>
+                    <button className="btn-remove-folder" onClick={() => removeFolder(f)}>✕</button>
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <div className="modal-field" style={{ marginTop: folders.length > 0 ? 20 : 0 }}>
+              <label>フォルダパスを追加</label>
+              <div className="folder-input-row">
+                <input
+                  autoFocus
+                  type="text"
+                  value={addFolderInput}
+                  onChange={e => setAddFolderInput(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') addFolder()
+                    if (e.key === 'Escape') setShowFolderManager(false)
+                  }}
+                  placeholder="例: C:\Users\naeka\Documents\notes"
+                />
+                <button className="btn-browse" onClick={openFolderDialog} title="フォルダを参照">📂</button>
+              </div>
+              {addFolderError && <span className="error">{addFolderError}</span>}
             </div>
             <div className="modal-actions">
-              <button onClick={() => setShowSettings(false)}>キャンセル</button>
-              <button className="btn-primary" onClick={saveSettings}>保存</button>
+              <button onClick={() => setShowFolderManager(false)}>閉じる</button>
+              <button className="btn-primary" onClick={addFolder}>追加</button>
             </div>
           </div>
         </div>

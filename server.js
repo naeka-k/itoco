@@ -2,6 +2,7 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const cors = require('cors');
+const { execFile } = require('child_process');
 
 const app = express();
 const PORT = 3001;
@@ -12,9 +13,12 @@ app.use(express.json({ limit: '20mb' }));
 
 function loadConfig() {
   try {
-    return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8'));
+    const raw = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf-8'));
+    if (Array.isArray(raw.folders)) return raw;
+    if (raw.folder) return { folders: [raw.folder] };
+    return { folders: [] };
   } catch {
-    return { folder: '' };
+    return { folders: [] };
   }
 }
 
@@ -29,21 +33,61 @@ function safePath(folder, filename) {
   return resolved;
 }
 
+function validateFolder(folder) {
+  if (!folder) return 'フォルダパスを入力してください';
+  if (!fs.existsSync(folder)) return 'フォルダが見つかりません';
+  if (!fs.statSync(folder).isDirectory()) return 'フォルダを指定してください';
+  return null;
+}
+
+// ── Folder picker dialog ──────────────────────
+app.get('/itoco/api/dialog/folder', (req, res) => {
+  const script = `
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+    [System.Reflection.Assembly]::LoadWithPartialName('System.Windows.Forms') | Out-Null
+    $d = New-Object System.Windows.Forms.FolderBrowserDialog
+    $d.Description = 'フォルダを選択してください'
+    if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+      Write-Output $d.SelectedPath
+    }
+  `
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
+  execFile('powershell', ['-NoProfile', '-EncodedCommand', encoded], { encoding: 'utf8' }, (err, stdout) => {
+    if (err) return res.status(500).json({ error: 'ダイアログを開けませんでした' })
+    const selected = stdout.trim()
+    if (!selected) return res.json({ cancelled: true })
+    res.json({ path: selected })
+  })
+})
+
+// ── Settings ──────────────────────────────────
 app.get('/itoco/api/settings', (req, res) => {
   res.json(loadConfig());
 });
 
-app.post('/itoco/api/settings', (req, res) => {
+app.post('/itoco/api/settings/folders', (req, res) => {
   const { folder } = req.body;
-  if (!folder) return res.status(400).json({ error: 'フォルダパスを入力してください' });
-  if (!fs.existsSync(folder)) return res.status(400).json({ error: 'フォルダが見つかりません' });
-  if (!fs.statSync(folder).isDirectory()) return res.status(400).json({ error: 'フォルダを指定してください' });
-  saveConfig({ folder });
-  res.json({ folder });
+  const err = validateFolder(folder);
+  if (err) return res.status(400).json({ error: err });
+  const config = loadConfig();
+  if (!config.folders.includes(folder)) {
+    config.folders.push(folder);
+    saveConfig(config);
+  }
+  res.json(config);
 });
 
+app.post('/itoco/api/settings/folders/remove', (req, res) => {
+  const { folder } = req.body;
+  const config = loadConfig();
+  config.folders = config.folders.filter(f => f !== folder);
+  saveConfig(config);
+  res.json(config);
+});
+
+// ── Files ─────────────────────────────────────
 app.get('/itoco/api/files', (req, res) => {
-  const { folder } = loadConfig();
+  const folder = req.query.folder;
   if (!folder) return res.json([]);
   try {
     const files = fs.readdirSync(folder)
@@ -56,7 +100,7 @@ app.get('/itoco/api/files', (req, res) => {
 });
 
 app.get('/itoco/api/files/:filename', (req, res) => {
-  const { folder } = loadConfig();
+  const folder = req.query.folder;
   if (!folder) return res.status(400).json({ error: 'フォルダ未設定' });
   const filePath = safePath(folder, req.params.filename);
   if (!filePath) return res.status(403).json({ error: 'Forbidden' });
@@ -69,7 +113,7 @@ app.get('/itoco/api/files/:filename', (req, res) => {
 });
 
 app.put('/itoco/api/files/:filename', (req, res) => {
-  const { folder } = loadConfig();
+  const folder = req.query.folder;
   if (!folder) return res.status(400).json({ error: 'フォルダ未設定' });
   const filePath = safePath(folder, req.params.filename);
   if (!filePath) return res.status(403).json({ error: 'Forbidden' });
@@ -82,7 +126,7 @@ app.put('/itoco/api/files/:filename', (req, res) => {
 });
 
 app.post('/itoco/api/files', (req, res) => {
-  const { folder } = loadConfig();
+  const folder = req.query.folder;
   if (!folder) return res.status(400).json({ error: 'フォルダ未設定' });
   const raw = (req.body.filename || '').trim();
   if (!raw) return res.status(400).json({ error: 'ファイル名を入力してください' });
@@ -99,7 +143,7 @@ app.post('/itoco/api/files', (req, res) => {
 });
 
 app.delete('/itoco/api/files/:filename', (req, res) => {
-  const { folder } = loadConfig();
+  const folder = req.query.folder;
   if (!folder) return res.status(400).json({ error: 'フォルダ未設定' });
   const filePath = safePath(folder, req.params.filename);
   if (!filePath) return res.status(403).json({ error: 'Forbidden' });
@@ -111,10 +155,11 @@ app.delete('/itoco/api/files/:filename', (req, res) => {
   }
 });
 
+// ── Images ────────────────────────────────────
 const ALLOWED_IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp'];
 
 app.post('/itoco/api/images', (req, res) => {
-  const { folder } = loadConfig();
+  const folder = req.query.folder;
   if (!folder) return res.status(400).json({ error: 'フォルダ未設定' });
   const { data, ext } = req.body;
   if (!ALLOWED_IMAGE_EXTS.includes(ext)) return res.status(400).json({ error: '対応していない画像形式です' });
